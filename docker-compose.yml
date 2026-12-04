@@ -1,0 +1,45 @@
+version: "3.8"
+
+# Local development stack: Postgres + Mongo + Redis.
+# Start with: docker compose up -d
+# The Next.js app runs on your host with `npm run dev`.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: potluck-postgres
+    environment:
+      POSTGRES_USER: potluck
+      POSTGRES_PASSWORD: potluck
+      POSTGRES_DB: potluck
+    ports:
+      - "5432:5432"
+    volumes:
+      - potluck_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U potluck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mongo:
+    image: mongo:7
+    container_name: potluck-mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - potluck_mongo:/data/db
+
+  redis:
+    image: redis:7-alpine
+    container_name: potluck-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - potluck_redis:/data
+
+volumes:
+  potluck_pg:
+  potluck_mongo:
+  potluck_redis:

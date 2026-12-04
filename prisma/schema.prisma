@@ -1,0 +1,392 @@
+// PotLuck platform schema - PostgreSQL (Prisma)
+// Money is stored as integer USD cents ("credits"). Never floats.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/* ========== Enums ========== */
+
+enum Role {
+  USER
+  VENUE_OWNER
+  ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  BANNED
+}
+
+enum OrgType {
+  RESTAURANT
+  HOTEL
+  BETTING_SHOP
+  FRIEND_GROUP
+  OTHER
+}
+
+enum Plan {
+  FREE
+  PRO
+  ENTERPRISE
+}
+
+enum OrgStatus {
+  PENDING
+  ACTIVE
+  SUSPENDED
+}
+
+enum GameType {
+  RAFFLE_ONCHAIN // VRF raffle, entries on Base via RaffleV2 contract
+  RAFFLE_JACKPOT // Off-chain raffle/jackpot pool paid in credits
+  PREDICTION // Pari-mutuel prediction bets on a question
+}
+
+enum GameStatus {
+  DRAFT
+  OPEN
+  DRAWING
+  COMPLETED
+  CANCELLED
+}
+
+enum LedgerType {
+  CREDIT_TOPUP // Stripe deposit +
+  ENTRY_FEE // join a game -
+  PRIZE_PAYOUT // win a game +
+  RAKE_FEE // platform rake on draw (revenue record)
+  VENUE_FEE // venue earnings on draw +
+  REFUND // game cancelled +
+  SUBSCRIPTION // plan payment record
+}
+
+enum LedgerStatus {
+  PENDING
+  COMPLETED
+  FAILED
+}
+
+enum PayoutStatus {
+  PENDING
+  APPROVED
+  PAID
+  REJECTED
+}
+
+enum PayoutMethod {
+  BANK
+  CRYPTO
+  STRIPE
+}
+
+enum MembershipRole {
+  OWNER
+  MANAGER
+  STAFF
+}
+
+/* ========== Auth ========== */
+
+model User {
+  id             String       @id @default(cuid())
+  email          String       @unique
+  emailVerified  DateTime?
+  name           String?
+  image          String?
+  hashedPassword String?
+  walletAddress  String?      @unique // lowercase EVM address
+  role           Role         @default(USER)
+  status         UserStatus   @default(ACTIVE)
+  // credit balance in USD cents, updated only inside transactions
+  creditBalance  Int          @default(0)
+  totalDeposited Int          @default(0)
+  totalWon       Int          @default(0)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  accounts       Account[]
+  sessions       Session[]
+  memberships    Membership[]
+  ownedOrgs      Org[]        @relation("OrgOwner")
+  entries        Entry[]
+  bets           PredictionBet[]
+  ledgerEntries  LedgerEntry[]
+  payouts        Payout[]
+  auditLogs      AuditLog[]
+
+  @@index([role])
+  @@index([status])
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String?
+  access_token      String?
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String?
+  session_state     String?
+  user              User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+/* ========== Venues (tenants) ========== */
+
+model Org {
+  id            String    @id @default(cuid())
+  name          String
+  slug          String    @unique // used in public URLs /venue/[slug]
+  description   String?
+  type          OrgType   @default(OTHER)
+  plan          Plan      @default(FREE)
+  status        OrgStatus @default(PENDING)
+  // basis points: 500 = 5 percent. Platform default rake, admin adjustable.
+  rakeBps       Int       @default(500)
+  // venue cut of each pot, capped by validation to 2000 bps
+  venueFeeBps   Int       @default(300)
+  logoUrl       String?
+  city          String?
+  country       String?
+  ownerId       String
+  creditBalance Int       @default(0) // venue earnings, withdrawable via payout
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  owner         User            @relation("OrgOwner", fields: [ownerId], references: [id])
+  members       Membership[]
+  games         Game[]
+  payouts       Payout[]
+  subscriptions Subscription[]
+
+  @@index([status])
+  @@index([plan])
+}
+
+model Membership {
+  id     String         @id @default(cuid())
+  orgId  String
+  userId String
+  role   MembershipRole @default(STAFF)
+  org    Org            @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  user   User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, userId])
+  @@index([userId])
+}
+
+/* ========== Games ========== */
+
+model Game {
+  id              String     @id @default(cuid())
+  code            String     @unique // short human code used on table QR cards
+  orgId           String
+  title           String
+  description     String?
+  type            GameType
+  status          GameStatus @default(DRAFT)
+  entryFeeCredits Int        @default(100) // $1.00 in credits
+  minEntries      Int        @default(1)
+  maxEntries      Int?
+  winnersCount    Int        @default(1) // 1 for raffle, N for jackpot pool split
+  rakeBps         Int        @default(500)
+  venueFeeBps     Int        @default(300)
+  startsAt        DateTime?
+  endsAt          DateTime?  // draw time for timer games
+  // provably fair draw (off-chain games)
+  serverSeedHash  String? // sha256(serverSeed) published while open
+  clientSeed      String?
+  serverSeed      String? // stored encrypted, revealed after draw
+  nonce           Int        @default(0)
+  // on-chain games
+  contractAddress String?
+  chainId         Int?
+  // prediction games
+  question        String?
+  settlesAt       DateTime?
+  // results
+  totalPotCredits Int        @default(0)
+  rakeCredits     Int        @default(0)
+  venueFeeCredits Int        @default(0)
+  payoutCredits   Int        @default(0)
+  winnerUserId    String?
+  winnerAddress   String?
+  drawResult      Json? // full proven-fair result payload
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  org      Org                @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  entries  Entry[]
+  options  PredictionOption[]
+  bets     PredictionBet[]
+  ledger   LedgerEntry[]
+
+  @@index([orgId])
+  @@index([status, endsAt])
+  @@index([type])
+}
+
+model PredictionOption {
+  id          String          @id @default(cuid())
+  gameId      String
+  label       String
+  totalStaked Int             @default(0)
+  isWinner    Boolean         @default(false)
+  game        Game            @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  bets        PredictionBet[]
+
+  @@index([gameId])
+}
+
+model PredictionBet {
+  id            String   @id @default(cuid())
+  gameId        String
+  optionId      String
+  userId        String
+  amountCredits Int
+  payoutCredits Int      @default(0)
+  createdAt     DateTime @default(now())
+
+  game   Game             @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  option PredictionOption @relation(fields: [optionId], references: [id], onDelete: Cascade)
+  user   User             @relation(fields: [userId], references: [id])
+
+  @@index([gameId])
+  @@index([userId])
+}
+
+model Entry {
+  id            String    @id @default(cuid())
+  gameId        String
+  userId        String? // null for on-chain entries recorded by tx only
+  walletAddress String?
+  amountCredits Int
+  txHash        String? // Base tx for RAFFLE_ONCHAIN entries
+  isWinner      Boolean   @default(false)
+  claimedAt     DateTime?
+  createdAt     DateTime  @default(now())
+
+  game Game  @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([gameId])
+  @@index([userId])
+}
+
+/* ========== Money ========== */
+
+model LedgerEntry {
+  id            String       @id @default(cuid())
+  userId        String?
+  orgId         String?
+  gameId        String?
+  type          LedgerType
+  amountCredits Int // signed: positive credits in, negative out
+  status        LedgerStatus @default(COMPLETED)
+  refId         String?      @unique // stripe session id or tx hash, idempotency
+  description   String?
+  createdAt     DateTime     @default(now())
+
+  user User? @relation(fields: [userId], references: [id])
+  game Game? @relation(fields: [gameId], references: [id])
+
+  @@index([userId])
+  @@index([orgId])
+  @@index([gameId])
+  @@index([type, createdAt])
+}
+
+model PlatformRevenue {
+  id            String   @id @default(cuid())
+  amountCredits Int
+  source        String // RAKE | SUBSCRIPTION | OTHER
+  orgId         String?
+  gameId        String?
+  createdAt     DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+model Payout {
+  id            String       @id @default(cuid())
+  userId        String? // user credit withdrawal
+  orgId         String? // venue earnings withdrawal
+  amountCredits Int
+  method        PayoutMethod
+  status        PayoutStatus @default(PENDING)
+  destination   String? // bank acct ref, wallet address, paypal email
+  note          String?
+  reviewedById  String?
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  user User? @relation(fields: [userId], references: [id])
+  org  Org?  @relation(fields: [orgId], references: [id])
+
+  @@index([status])
+}
+
+model Subscription {
+  id                   String    @id @default(cuid())
+  orgId                String
+  plan                 Plan      @default(PRO)
+  stripeSubscriptionId String    @unique
+  stripeCustomerId     String
+  status               String    @default("active")
+  currentPeriodEnd     DateTime?
+  createdAt            DateTime  @default(now())
+
+  org Org @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+}
+
+/* ========== Security ========== */
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  action     String // e.g. USER_SUSPEND, GAME_CANCEL, PAYOUT_APPROVE
+  resource   String
+  resourceId String?
+  ip         String?
+  meta       Json?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation(fields: [actorId], references: [id])
+
+  @@index([createdAt])
+  @@index([action])
+}
